@@ -1,0 +1,45 @@
+{
+  "name": "mcp-retry-safe",
+  "version": "0.0.0",
+  "description": "Retry safety for MCP tools: a retried tool call replays the original result instead of running the side effect twice.",
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "idempotency",
+    "idempotency-key",
+    "retry",
+    "agents",
+    "tools"
+  ],
+  "license": "MIT",
+  "author": "Daniel Oliveros",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "check": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "peerDependencies": {
+    "@modelcontextprotocol/server": "^2.4.0"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/client": "2.4.0",
+    "@modelcontextprotocol/server": "2.4.0",
+    "@types/node": "^24.0.0",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2",
+    "zod": "^4.6.7"
+  }
+}
