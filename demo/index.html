@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Your agent paid twice — mcp-retry-safe demo</title>
+  <meta name="description" content="A lost MCP response makes an agent retry a payment. Watch it charge twice, then once with mcp-retry-safe.">
+  <link rel="stylesheet" href="./src/styles.css">
+</head>
+<body>
+  <header class="intro">
+    <p class="eyebrow">mcp-retry-safe · live demo</p>
+    <h1>Your agent paid twice</h1>
+    <p class="lede">An agent calls <code>charge_card</code>. The card is charged and the server replies, but the reply is lost on the way back. The agent can't tell whether the charge went through, so it retries.</p>
+    <p class="note">Everything below runs in your browser on the real library and the official MCP TypeScript SDK: a real server and client, linked in memory. Only the network that loses the reply is staged. No backend, no tracking.</p>
+  </header>
+
+  <main>
+    <section class="controls" aria-label="Scenario">
+      <fieldset class="scenarios">
+        <legend>Scenario</legend>
+        <div id="scenario-list" class="segmented"></div>
+        <p id="scenario-summary" class="summary"></p>
+      </fieldset>
+      <div class="toggles">
+        <label class="switch"><input type="checkbox" id="protected"> <span>mcp-retry-safe</span></label>
+        <label class="switch"><input type="checkbox" id="restart"> <span>Restart the server between attempts</span></label>
+        <button type="button" id="run" class="primary">Run</button>
+      </div>
+    </section>
+
+    <div class="stage">
+      <section class="timeline-panel" aria-labelledby="timeline-heading">
+        <h2 id="timeline-heading">What happened</h2>
+        <ol id="timeline" class="timeline" aria-live="polite"></ol>
+      </section>
+
+      <aside class="side">
+        <section class="ledger" aria-labelledby="ledger-heading">
+          <h2 id="ledger-heading">Card statement</h2>
+          <p class="count"><span id="charge-count">0</span> <span id="charge-label">charges</span></p>
+          <ul id="charges" class="charges"></ul>
+        </section>
+        <section class="outcome" aria-labelledby="outcome-heading">
+          <h2 id="outcome-heading">What the agent ended up with</h2>
+          <p id="outcome-status"></p>
+          <p id="outcome-text" class="outcome-text">Run a scenario to see.</p>
+        </section>
+      </aside>
+    </div>
+
+    <section class="contract" aria-labelledby="contract-heading">
+      <div class="contract-head">
+        <div>
+          <h2 id="contract-heading">Lost-response test contract, A1–A5</h2>
+          <p>Each check commits a charge, loses the reply, restarts the server over the same store, then retries. A5 moves the clock forward 24 h 23 min. Retention in this demo is 48 h.</p>
+        </div>
+        <button type="button" id="run-contract">Run the contract</button>
+      </div>
+      <ol id="contract" class="contract-list"></ol>
+    </section>
+  </main>
+
+  <footer>
+    <p><code>npm install mcp-retry-safe</code> · MIT licensed · The store here is in memory and stands in for Postgres, Redis or DynamoDB, which the package also ships.</p>
+  </footer>
+  <script type="module" src="./src/main.ts"></script>
+</body>
+</html>
