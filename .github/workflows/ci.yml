@@ -15,6 +15,22 @@ jobs:
     strategy:
       matrix:
         node-version: ["22", "24"]
+    services:
+      # A real server as well as the in-process PGlite: only a server, with a
+      # connection pool, exercises truly concurrent claims.
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+    env:
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

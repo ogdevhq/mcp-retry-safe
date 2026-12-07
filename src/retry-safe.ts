@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { isInputRequiredResult } from '@modelcontextprotocol/server';
-import type { CallToolResult, ServerContext } from '@modelcontextprotocol/server';
+import { fromJsonSchema, isInputRequiredResult } from '@modelcontextprotocol/server';
+import type { CallToolResult, McpServer, RegisteredTool, ServerContext } from '@modelcontextprotocol/server';
 import { canonicalJson, digest } from './canonical.js';
 import type { IdempotencyStore } from './store.js';
 
@@ -79,6 +79,12 @@ export interface RetrySafe {
   tool<Args>(name: string, handler: RetrySafeHandler<Args>): (args: Args, ctx: ServerContext) => Promise<CallToolResult>;
   /** Recover an operation's outcome from its key alone. */
   lookup(key: string, options?: { scope?: string }): Promise<LookupResult>;
+  /**
+   * Register a read-only tool (default name `get_operation_status`) that lets an
+   * agent recover an operation's outcome from its key alone, without retrying it.
+   * Lookups are confined to the caller's scope.
+   */
+  registerStatusTool(server: McpServer, options?: { name?: string; description?: string }): RegisteredTool;
 }
 
 export function retrySafe(options: RetrySafeOptions): RetrySafe {
@@ -160,7 +166,56 @@ export function retrySafe(options: RetrySafeOptions): RetrySafe {
     };
   }
 
-  return { tool, lookup };
+  function registerStatusTool(server: McpServer, toolOptions: { name?: string; description?: string } = {}): RegisteredTool {
+    const hours = Math.round((retentionMs / 3_600_000) * 10) / 10;
+    return server.registerTool(
+      toolOptions.name ?? 'get_operation_status',
+      {
+        description:
+          toolOptions.description ??
+          `Look up an earlier tool call by the idempotency key it was sent with, without running anything. ` +
+            `Use it when a call's response was lost: it returns the original result if the call finished, ` +
+            `or says the call is still running or was never recorded. Records are kept for ${hours} hours.`,
+        inputSchema: fromJsonSchema<{ key: string }>({
+          type: 'object',
+          properties: { key: { type: 'string', description: 'The idempotency key the original call was sent with.' } },
+          required: ['key'],
+        }),
+        annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
+      },
+      async ({ key }, ctx) => {
+        const scope = scopeOf(ctx);
+        const found = await lookup(key, scope === undefined ? {} : { scope });
+        if (found.status === 'completed') {
+          return {
+            content: [
+              { type: 'text', text: `Operation "${key}" finished at ${new Date(found.completedAt).toISOString()}. Its original result follows; do not run it again.` },
+              ...found.result.content,
+            ],
+            structuredContent: { status: 'completed', key, resultDigest: found.resultDigest, completedAt: found.completedAt, expiresAt: found.expiresAt, result: found.result },
+          };
+        }
+        if (found.status === 'in_progress') {
+          const retryAfterMs = Math.max(1000, found.leaseExpiresAt - now());
+          return {
+            content: [{ type: 'text', text: `Operation "${key}" is still running. Check again in about ${Math.ceil(retryAfterMs / 1000)} s.` }],
+            structuredContent: { status: 'in_progress', key, retryAfterMs },
+          };
+        }
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `No record of operation "${key}" in the last ${hours} hours. If it was sent within that time, it never started, so retrying it with the same key is safe.`,
+            },
+          ],
+          structuredContent: { status: 'unknown', key },
+        };
+      },
+    );
+  }
+
+  return { tool, lookup, registerStatusTool };
 }
 
 function readKey(ctx: ServerContext | undefined, fields: readonly string[]): unknown {

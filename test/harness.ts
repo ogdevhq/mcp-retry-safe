@@ -17,6 +17,8 @@ export interface HarnessOptions extends Partial<RetrySafeOptions> {
   afterCharge?: (charge: Charge) => Promise<void> | void;
   /** Make the tool fail on demand. */
   failWith?: () => 'throw' | 'isError' | undefined;
+  /** Share one ledger across harnesses, e.g. across a simulated restart. */
+  ledger?: Charge[];
 }
 
 /**
@@ -25,7 +27,7 @@ export interface HarnessOptions extends Partial<RetrySafeOptions> {
  * the externally countable effect the lost-response test contract asks for.
  */
 export async function createHarness(options: HarnessOptions = {}) {
-  const ledger: Charge[] = [];
+  const ledger: Charge[] = options.ledger ?? [];
   const store = options.store ?? new MemoryStore();
   const safe = retrySafe({ ...options, store });
 
@@ -55,6 +57,7 @@ export async function createHarness(options: HarnessOptions = {}) {
         content: [{ type: 'text', text: `Refunded ${customer} ${amount}` }],
       })),
     );
+    safe.registerStatusTool(server);
   }
 
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -96,6 +99,10 @@ export async function createHarness(options: HarnessOptions = {}) {
         { name, arguments: { ...args }, ...(key === undefined ? {} : { _meta: { 'idempotency-key': key } }) },
         { timeout },
       );
+    },
+    /** Ask the server's status tool about a key, without retrying the operation. */
+    status(key: string) {
+      return client.callTool({ name: 'get_operation_status', arguments: { key } });
     },
     /** The next tools/call will execute, but its response will be lost. */
     loseNextResponse() {
