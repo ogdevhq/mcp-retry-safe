@@ -166,6 +166,7 @@ function pgliteFixture(): StoreFixture {
 
 function postgresFixture(): StoreFixture {
   let pool: pg.Pool | undefined;
+  let reopened: pg.Pool[] = [];
   const table = `retry_safe_test_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
   return {
     name: 'PostgresStore (server)',
@@ -182,9 +183,11 @@ function postgresFixture(): StoreFixture {
     },
     async close() {
       await pool?.query(`DROP TABLE IF EXISTS ${table}`);
-      await Promise.all([pool?.end(), ...reopened.map((p) => p.end())]);
+      const pools = [pool, ...reopened];
+      pool = undefined;
+      reopened = [];
+      await Promise.all(pools.map((p) => p?.end()));
     },
   };
 }
 
-const reopened: pg.Pool[] = [];

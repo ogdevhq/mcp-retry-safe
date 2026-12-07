@@ -36,9 +36,9 @@ for (const fixture of durable) {
     const open: Array<{ close(): Promise<void> }> = [];
 
     afterEach(async () => {
+      ledger.length = 0;
       await Promise.all(open.splice(0).map((h) => h.close()));
       await fixture.close();
-      ledger.length = 0;
     });
 
     /** A server process over the given store. Retention outlasts the A5 delay. */
