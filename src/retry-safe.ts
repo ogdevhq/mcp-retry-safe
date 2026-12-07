@@ -4,8 +4,8 @@ import type { CallToolResult, McpServer, RegisteredTool, ServerContext } from '@
 import { canonicalJson, digest } from './canonical.js';
 import type { IdempotencyStore } from './store.js';
 
-/** `_meta` key this library writes on every result it touches. */
-export const META_KEY = 'mcp-retry-safe/operation';
+import { META_KEY } from './meta.js';
+export { META_KEY };
 
 /** `_meta` fields read as the caller's idempotency key, in order. */
 export const DEFAULT_KEY_FIELDS = ['idempotency-key', 'idempotencyKey'] as const;

@@ -1,6 +1,6 @@
 {
   "name": "mcp-retry-safe",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "Retry safety for MCP tools: a retried tool call replays the original result instead of running the side effect twice.",
   "keywords": [
     "mcp",
@@ -14,6 +14,7 @@
   "license": "MIT",
   "author": "Daniel Oliveros",
   "type": "module",
+  "sideEffects": false,
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -22,6 +23,18 @@
     "./postgres": {
       "types": "./dist/postgres.d.ts",
       "import": "./dist/postgres.js"
+    },
+    "./redis": {
+      "types": "./dist/redis.d.ts",
+      "import": "./dist/redis.js"
+    },
+    "./dynamodb": {
+      "types": "./dist/dynamodb.d.ts",
+      "import": "./dist/dynamodb.js"
+    },
+    "./client": {
+      "types": "./dist/client.d.ts",
+      "import": "./dist/client.js"
     }
   },
   "files": [
@@ -33,20 +46,51 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "check": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "prepublishOnly": "npm run check && npm test && npm run build",
+    "demo:dev": "vite --config demo/vite.config.ts",
+    "demo:build": "vite build --config demo/vite.config.ts",
+    "demo:check": "tsc -p demo/tsconfig.json"
   },
   "peerDependencies": {
+    "@aws-sdk/client-dynamodb": "^3.600.0",
+    "@modelcontextprotocol/client": "^2.4.0",
     "@modelcontextprotocol/server": "^2.4.0"
   },
+  "peerDependenciesMeta": {
+    "@modelcontextprotocol/server": {
+      "optional": true
+    },
+    "@modelcontextprotocol/client": {
+      "optional": true
+    },
+    "@aws-sdk/client-dynamodb": {
+      "optional": true
+    }
+  },
   "devDependencies": {
+    "@aws-sdk/client-dynamodb": "^3.1186.0",
     "@electric-sql/pglite": "^0.6.2",
     "@modelcontextprotocol/client": "2.4.0",
     "@modelcontextprotocol/server": "2.4.0",
+    "@noble/hashes": "^2.5.0",
     "@types/node": "^24.0.0",
     "@types/pg": "^8.23.1",
+    "dynalite": "^4.0.0",
+    "ioredis": "^5.11.1",
+    "ioredis-mock": "^9.0.0",
     "pg": "^8.23.1",
     "typescript": "^7.0.2",
+    "vite": "^8.4.1",
     "vitest": "^5.1.2",
     "zod": "^4.6.7"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ogdevhq/mcp-retry-safe.git"
+  },
+  "homepage": "https://github.com/ogdevhq/mcp-retry-safe#readme",
+  "bugs": {
+    "url": "https://github.com/ogdevhq/mcp-retry-safe/issues"
   }
 }
