@@ -31,7 +31,9 @@ const durable = storeFixtures()
 
 for (const fixture of durable) {
   describe(`lost-response contract on ${fixture.name}`, () => {
-    let clock = 1_764_000_000_000;
+    // Real time, not a fixed date: a real DynamoDB may delete items whose `ttl`
+    // (set from this clock) is already in the past, in the middle of a test.
+    let clock = Date.now();
     const ledger: Charge[] = [];
     const open: Array<{ close(): Promise<void> }> = [];
 
