@@ -20,7 +20,7 @@ const IDENTIFIER = /^[a-z_][a-z0-9_]{0,62}(\.[a-z_][a-z0-9_]{0,62})?$/;
 export function postgresSchema(options: PostgresStoreOptions = {}): string[] {
   const table = tableName(options);
   // An index lives in its table's schema, so its name is never qualified.
-  const index = `${table.split('.').pop()}_expires_at_idx`.slice(0, 63);
+  const index = `${table.split('.').pop()}_forget_at_idx`.slice(0, 63);
   return [
     `CREATE TABLE IF NOT EXISTS ${table} (
   key              text    PRIMARY KEY,
@@ -31,10 +31,13 @@ export function postgresSchema(options: PostgresStoreOptions = {}): string[] {
   lease_expires_at bigint,
   completed_at     bigint,
   expires_at       bigint,
+  forget_at        bigint,
   result           text,
   result_digest    text
 )`,
-    `CREATE INDEX IF NOT EXISTS ${index} ON ${table} (expires_at) WHERE state = 'completed'`,
+    // Tables created before forget_at existed get it here; their rows keep NULL.
+    `ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS forget_at bigint`,
+    `CREATE INDEX IF NOT EXISTS ${index} ON ${table} (forget_at) WHERE state = 'completed'`,
   ];
 }
 
@@ -71,9 +74,9 @@ export class PostgresStore implements IdempotencyStore {
       // UPDATE locks the existing row and re-checks the WHERE clause, so two
       // concurrent claims can never both succeed.
       //
-      // Takes the key when: it is new; its completed record has expired (start
-      // fresh, created_at reset); or its pending record's lease ran out and the
-      // fingerprint matches (takeover, created_at kept).
+      // Takes the key when: it is new; its completed record has been forgotten
+      // (start fresh, created_at reset); or its pending record's lease ran out and
+      // the fingerprint matches (takeover, created_at kept).
       const claimed = await this.#db.query(
         `INSERT INTO ${t} AS o (key, fingerprint, state, owner, created_at, lease_expires_at)
          VALUES ($1, $2, 'pending', $3, $4, $5)
@@ -85,9 +88,10 @@ export class PostgresStore implements IdempotencyStore {
            lease_expires_at = EXCLUDED.lease_expires_at,
            completed_at = NULL,
            expires_at = NULL,
+           forget_at = NULL,
            result = NULL,
            result_digest = NULL
-         WHERE (o.state = 'completed' AND o.expires_at <= $4)
+         WHERE (o.state = 'completed' AND COALESCE(o.forget_at, o.expires_at) <= $4)
             OR (o.state = 'pending' AND o.lease_expires_at <= $4 AND o.fingerprint = $2)
          RETURNING created_at`,
         [key, fingerprint, owner, now, now + leaseMs],
@@ -115,16 +119,16 @@ export class PostgresStore implements IdempotencyStore {
     return rows.length > 0;
   }
 
-  async complete({ key, owner, now, retentionMs, result, resultDigest }: CompleteInput): Promise<boolean> {
+  async complete({ key, owner, now, retentionMs, forgetMs, result, resultDigest }: CompleteInput): Promise<boolean> {
     const { rows } = await this.#db.query(
       `UPDATE ${this.#table} SET
          state = 'completed', owner = NULL, lease_expires_at = NULL,
-         completed_at = $3, expires_at = $4, result = $5, result_digest = $6
+         completed_at = $3, expires_at = $4, forget_at = $5, result = $6, result_digest = $7
        WHERE key = $1 AND state = 'pending' AND owner = $2
        RETURNING key`,
       // Stored as text, not jsonb: jsonb would normalize the result, and the replay
       // must be byte-for-byte what the first caller would have received.
-      [key, owner, now, now + retentionMs, JSON.stringify(result), resultDigest],
+      [key, owner, now, now + retentionMs, now + forgetMs, JSON.stringify(result), resultDigest],
     );
     return rows.length > 0;
   }
@@ -151,24 +155,26 @@ export class PostgresStore implements IdempotencyStore {
         leaseExpiresAt: Number(row.lease_expires_at),
       };
     }
-    const expiresAt = Number(row.expires_at);
-    if (expiresAt <= now) return undefined;
+    // A record written before forget_at existed is forgotten at its expiry.
+    const forgetAt = Number(row.forget_at ?? row.expires_at);
+    if (forgetAt <= now) return undefined;
     return {
       state: 'completed',
       key,
       fingerprint: String(row.fingerprint),
       createdAt: Number(row.created_at),
       completedAt: Number(row.completed_at),
-      expiresAt,
+      expiresAt: Number(row.expires_at),
+      forgetAt,
       result: JSON.parse(String(row.result)),
       resultDigest: String(row.result_digest),
     };
   }
 
-  /** Delete completed records that have expired. Returns how many were removed. */
+  /** Delete completed records past their forget time. Returns how many were removed. */
   async prune(now: number = Date.now()): Promise<number> {
     const { rows } = await this.#db.query(
-      `DELETE FROM ${this.#table} WHERE state = 'completed' AND expires_at <= $1 RETURNING key`,
+      `DELETE FROM ${this.#table} WHERE state = 'completed' AND COALESCE(forget_at, expires_at) <= $1 RETURNING key`,
       [now],
     );
     return rows.length;

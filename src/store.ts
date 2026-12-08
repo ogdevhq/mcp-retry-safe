@@ -10,7 +10,7 @@ export interface IdempotencyStore {
   /**
    * Try to become the one executor of `key`.
    *
-   * - Free key (never seen, or its completed record has expired): create a pending
+   * - Free key (never seen, or its completed record has been forgotten): create a pending
    *   record owned by `owner` and return `claimed`.
    * - Pending record whose lease has expired *and* whose fingerprint matches:
    *   the previous executor is presumed dead; hand the key to `owner` and return
@@ -23,16 +23,17 @@ export interface IdempotencyStore {
   renew(input: { key: string; owner: string; now: number; leaseMs: number }): Promise<boolean>;
 
   /**
-   * Turn `owner`'s pending record into a completed one that is kept until
-   * `now + retentionMs`. Returns false (and changes nothing) if `owner` no longer
-   * holds the key.
+   * Turn `owner`'s pending record into a completed one. Its result is replayed
+   * until `now + retentionMs` (`expiresAt`); the whole record is kept, and the key
+   * stays taken, until `now + forgetMs` (`forgetAt`). Returns false (and changes
+   * nothing) if `owner` no longer holds the key.
    */
   complete(input: CompleteInput): Promise<boolean>;
 
   /** Delete `owner`'s pending record so the key can be claimed again. */
   release(input: { key: string; owner: string }): Promise<boolean>;
 
-  /** Read the current record. Expired completed records read as `undefined`. */
+  /** Read the current record. Completed records past `forgetAt` read as `undefined`. */
   get(input: { key: string; now: number }): Promise<OperationRecord | undefined>;
 }
 
@@ -49,6 +50,8 @@ export interface CompleteInput {
   owner: string;
   now: number;
   retentionMs: number;
+  /** How long the record is kept, and the key stays taken. At least `retentionMs`. */
+  forgetMs: number;
   result: unknown;
   resultDigest: string;
 }
@@ -72,7 +75,10 @@ export interface CompletedRecord {
   fingerprint: string;
   createdAt: number;
   completedAt: number;
+  /** Until when the result is replayed. */
   expiresAt: number;
+  /** Until when the record is kept and the key stays taken. */
+  forgetAt: number;
   result: unknown;
   resultDigest: string;
 }
@@ -118,7 +124,7 @@ export class MemoryStore implements IdempotencyStore {
     return true;
   }
 
-  async complete({ key, owner, now, retentionMs, result, resultDigest }: CompleteInput): Promise<boolean> {
+  async complete({ key, owner, now, retentionMs, forgetMs, result, resultDigest }: CompleteInput): Promise<boolean> {
     const existing = this.#records.get(key);
     if (existing?.state !== 'pending' || existing.owner !== owner) return false;
     this.#records.set(key, {
@@ -128,6 +134,7 @@ export class MemoryStore implements IdempotencyStore {
       createdAt: existing.createdAt,
       completedAt: now,
       expiresAt: now + retentionMs,
+      forgetAt: now + forgetMs,
       result: structuredClone(result),
       resultDigest,
     });
@@ -148,7 +155,7 @@ export class MemoryStore implements IdempotencyStore {
 
   #read(key: string, now: number): OperationRecord | undefined {
     const existing = this.#records.get(key);
-    if (existing?.state === 'completed' && existing.expiresAt <= now) {
+    if (existing?.state === 'completed' && existing.forgetAt <= now) {
       this.#records.delete(key);
       return undefined;
     }

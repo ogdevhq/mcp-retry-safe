@@ -42,23 +42,37 @@ for (const makeFixture of storeFixtures()) {
     it('completes only for the owner, and returns the result exactly', async () => {
       await fresh();
       await store.claim(claimInput('a'));
-      const complete = { key: 'k', now: T0 + 5, retentionMs: 60_000, result, resultDigest: 'd-1' };
+      const complete = { key: 'k', now: T0 + 5, retentionMs: 60_000, forgetMs: 120_000, result, resultDigest: 'd-1' };
       expect(await store.complete({ ...complete, owner: 'intruder' })).toBe(false);
       expect(await store.complete({ ...complete, owner: 'a' })).toBe(true);
       expect(await store.complete({ ...complete, owner: 'a' })).toBe(false);
 
       const record = await store.get({ key: 'k', now: T0 + 10 });
       expect(record).toEqual({
-        state: 'completed', key: 'k', fingerprint: 'fp-1', createdAt: T0, completedAt: T0 + 5, expiresAt: T0 + 60_005, result, resultDigest: 'd-1',
+        state: 'completed', key: 'k', fingerprint: 'fp-1', createdAt: T0, completedAt: T0 + 5, expiresAt: T0 + 60_005, forgetAt: T0 + 120_005, result, resultDigest: 'd-1',
       });
       expect(await store.claim(claimInput('b', T0 + 10))).toMatchObject({ outcome: 'existing', record: { state: 'completed' } });
     });
 
-    it('frees a completed key when its retention runs out', async () => {
+    it('keeps a completed record past its retention, until forgetAt, then frees the key', async () => {
       await fresh();
       await store.claim(claimInput('a'));
-      await store.complete({ key: 'k', owner: 'a', now: T0, retentionMs: 1_000, result, resultDigest: 'd' });
-      expect(await store.get({ key: 'k', now: T0 + 999 })).toBeDefined();
+      await store.complete({ key: 'k', owner: 'a', now: T0, retentionMs: 1_000, forgetMs: 5_000, result, resultDigest: 'd' });
+      // Past retention: the record is still there, and the key is still taken.
+      expect(await store.get({ key: 'k', now: T0 + 1_000 })).toMatchObject({ state: 'completed', expiresAt: T0 + 1_000, forgetAt: T0 + 5_000 });
+      expect(await store.claim(claimInput('b', T0 + 4_999))).toMatchObject({ outcome: 'existing', record: { state: 'completed' } });
+      // At forgetAt the key is free again.
+      expect(await store.get({ key: 'k', now: T0 + 5_000 })).toBeUndefined();
+      expect(await store.claim(claimInput('b', T0 + 5_000, 'fp-2'))).toEqual({ outcome: 'claimed', takeover: false });
+    });
+
+    it.skipIf(fixture.makeLegacy === undefined)('treats a completed record written before forgetAt existed as forgotten at its old expiry', async () => {
+      await fresh();
+      await store.claim(claimInput('a'));
+      await store.complete({ key: 'k', owner: 'a', now: T0, retentionMs: 1_000, forgetMs: 5_000, result, resultDigest: 'd' });
+      await fixture.makeLegacy?.('k');
+      expect(await store.get({ key: 'k', now: T0 + 999 })).toMatchObject({ state: 'completed', expiresAt: T0 + 1_000, forgetAt: T0 + 1_000 });
+      expect(await store.claim(claimInput('b', T0 + 999))).toMatchObject({ outcome: 'existing', record: { state: 'completed', forgetAt: T0 + 1_000 } });
       expect(await store.get({ key: 'k', now: T0 + 1_000 })).toBeUndefined();
       expect(await store.claim(claimInput('b', T0 + 1_000, 'fp-2'))).toEqual({ outcome: 'claimed', takeover: false });
     });
@@ -70,7 +84,7 @@ for (const makeFixture of storeFixtures()) {
       expect(await store.claim(claimInput('b', T0 + LEASE, 'other-fp'))).toMatchObject({ outcome: 'existing', record: { owner: 'dead' } });
       expect(await store.claim(claimInput('b', T0 + LEASE))).toEqual({ outcome: 'claimed', takeover: true });
       // The dead owner can no longer finish or release it.
-      expect(await store.complete({ key: 'k', owner: 'dead', now: T0 + LEASE, retentionMs: 1, result, resultDigest: 'd' })).toBe(false);
+      expect(await store.complete({ key: 'k', owner: 'dead', now: T0 + LEASE, retentionMs: 1, forgetMs: 1, result, resultDigest: 'd' })).toBe(false);
       expect(await store.release({ key: 'k', owner: 'dead' })).toBe(false);
     });
 
@@ -95,7 +109,7 @@ for (const makeFixture of storeFixtures()) {
     it('keeps records across a reopen, as after a restart', async () => {
       await fresh();
       await store.claim(claimInput('a'));
-      await store.complete({ key: 'k', owner: 'a', now: T0, retentionMs: 60_000, result, resultDigest: 'd' });
+      await store.complete({ key: 'k', owner: 'a', now: T0, retentionMs: 60_000, forgetMs: 60_000, result, resultDigest: 'd' });
       const reopened = await fixture.reopen();
       expect(await reopened.get({ key: 'k', now: T0 + 1 })).toMatchObject({ state: 'completed', result });
     });
@@ -109,17 +123,19 @@ describe('PostgresStore specifics', () => {
     db = undefined;
   });
 
-  it('prunes expired completed records and nothing else', async () => {
+  it('prunes completed records past forgetAt and nothing else', async () => {
     db = new PGlite();
     await createSchema(db as Queryable);
     const store = new PostgresStore(db as Queryable);
-    for (const [key, retentionMs] of [['old', 1_000], ['new', 60_000]] as const) {
+    // 'expired' is past retention but not yet forgotten; 'forgotten' is past both.
+    for (const [key, forgetMs] of [['forgotten', 1_000], ['expired', 60_000]] as const) {
       await store.claim({ key, fingerprint: 'f', owner: 'o', now: T0, leaseMs: LEASE });
-      await store.complete({ key, owner: 'o', now: T0, retentionMs, result, resultDigest: 'd' });
+      await store.complete({ key, owner: 'o', now: T0, retentionMs: 1_000, forgetMs, result, resultDigest: 'd' });
     }
     await store.claim({ key: 'running', fingerprint: 'f', owner: 'o', now: T0, leaseMs: LEASE });
     expect(await store.prune(T0 + 1_000)).toBe(1);
-    expect(await store.get({ key: 'new', now: T0 + 1_000 })).toBeDefined();
+    expect(await store.get({ key: 'forgotten', now: T0 + 1_000 })).toBeUndefined();
+    expect(await store.get({ key: 'expired', now: T0 + 1_000 })).toBeDefined();
     expect(await store.get({ key: 'running', now: T0 + 1_000 })).toBeDefined();
   });
 
@@ -129,12 +145,30 @@ describe('PostgresStore specifics', () => {
     await createSchema(db as Queryable, { table: 'billing.tool_ops' });
     const store = new PostgresStore(db as Queryable, { table: 'billing.tool_ops' });
     expect(await store.claim({ key: 'k', fingerprint: 'f', owner: 'o', now: T0, leaseMs: LEASE })).toEqual({ outcome: 'claimed', takeover: false });
-    expect(postgresSchema({ table: 'billing.tool_ops' })[1]).toContain('INDEX IF NOT EXISTS tool_ops_expires_at_idx ON billing.tool_ops');
+    expect(postgresSchema({ table: 'billing.tool_ops' })[2]).toContain('INDEX IF NOT EXISTS tool_ops_forget_at_idx ON billing.tool_ops');
   });
 
   it('refuses table names that are not plain identifiers', () => {
     expect(() => new PostgresStore({ query: async () => ({ rows: [] }) }, { table: 'ops; DROP TABLE users' })).toThrow(TypeError);
     expect(() => postgresSchema({ table: 'Ops' })).toThrow(TypeError);
+  });
+
+  it('adds forget_at to a table created before it existed, and keeps its rows usable', async () => {
+    db = new PGlite();
+    // The table as created by the first release, without forget_at.
+    await db.query(`CREATE TABLE retry_safe_operations (
+      key text PRIMARY KEY, fingerprint text NOT NULL,
+      state text NOT NULL CHECK (state IN ('pending', 'completed')), owner text,
+      created_at bigint NOT NULL, lease_expires_at bigint, completed_at bigint,
+      expires_at bigint, result text, result_digest text)`);
+    await db.query(`INSERT INTO retry_safe_operations (key, fingerprint, state, created_at, completed_at, expires_at, result, result_digest)
+      VALUES ('old', 'f', 'completed', $1, $1, $2, '{"content":[]}', 'd'), ('old-2', 'f', 'completed', $1, $1, $2, '{"content":[]}', 'd')`, [T0, T0 + 1_000]);
+    await createSchema(db as Queryable);
+    const store = new PostgresStore(db as Queryable);
+    expect(await store.get({ key: 'old', now: T0 + 999 })).toMatchObject({ state: 'completed', forgetAt: T0 + 1_000 });
+    expect(await store.claim({ key: 'old', fingerprint: 'f2', owner: 'o', now: T0 + 1_000, leaseMs: LEASE })).toEqual({ outcome: 'claimed', takeover: false });
+    expect(await store.prune(T0 + 999)).toBe(0);
+    expect(await store.prune(T0 + 1_000)).toBe(1);
   });
 
   it('is safe to create the schema twice', async () => {
