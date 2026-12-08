@@ -8,6 +8,8 @@ When an MCP tool call succeeds but its response is lost (a timeout, a dropped co
 
 > **Status: 0.1, not yet published to npm.** The API may change before 1.0.
 
+**[Live demo](https://ogdevhq.github.io/mcp-retry-safe/)**: a lost response makes an agent charge a card twice; switch the library on and it charges once. It runs the real library and MCP SDK in your browser.
+
 ## Install
 
 ```sh

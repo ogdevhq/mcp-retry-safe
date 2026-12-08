@@ -135,3 +135,4 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); ou
 .contract-list .detail { color: var(--muted); font-size: 0.88rem; font-family: ui-monospace, Menlo, monospace; }
 
 footer { margin-top: 24px; color: var(--muted); font-size: 0.88rem; }
+footer a { color: var(--accent); }
