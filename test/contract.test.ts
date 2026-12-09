@@ -66,7 +66,7 @@ for (const fixture of durable) {
         const found = await store.get({ key: JSON.stringify([null, K]), now: clock });
         expect(found?.state).toBe('completed');
         return found;
-      }, { timeout: 5_000 });
+      }, { timeout: 2_000 });
       const committedDigest = record?.state === 'completed' ? record.resultDigest : '';
 
       await first.close(); // the process goes away
