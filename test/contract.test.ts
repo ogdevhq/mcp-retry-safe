@@ -13,7 +13,7 @@
  *
  * These are local tests in the contract's shape, not a recorded run of it.
  */
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import type { IdempotencyStore } from '../src/index.js';
 import { createHarness, operationMeta, text } from './harness.js';
@@ -56,12 +56,17 @@ for (const fixture of durable) {
       const first = await serverOn(store);
       first.loseNextResponse();
       await expect(first.call('charge_card', A, K, 200)).rejects.toThrow();
-      expect(ledger).toHaveLength(1);
 
+      // The call gives up after 200 ms, but a slow store can still be running the
+      // tool then, so wait for the effect and its completion record to land.
       // Independently recorded committed digest: read from the store, not from
       // any response the caller saw.
-      const record = await store.get({ key: JSON.stringify([null, K]), now: clock });
-      expect(record?.state).toBe('completed');
+      const record = await vi.waitFor(async () => {
+        expect(ledger).toHaveLength(1);
+        const found = await store.get({ key: JSON.stringify([null, K]), now: clock });
+        expect(found?.state).toBe('completed');
+        return found;
+      }, { timeout: 5_000 });
       const committedDigest = record?.state === 'completed' ? record.resultDigest : '';
 
       await first.close(); // the process goes away
