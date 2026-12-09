@@ -71,6 +71,7 @@ Each result carries `_meta["mcp-retry-safe/operation"]` with a `status`:
 | `replayed` | Same key, same tool and arguments, after the first call finished | No: the original result is returned |
 | `in_progress` | Same key while the first call is still running (`isError`, with `retryAfterMs`) | No |
 | `binding_mismatch` | Same key with a different tool or different arguments (`isError`) | No |
+| `expired` | Same key, same tool and arguments, after `retentionMs` but within `rememberMs` (`isError`, with the original `resultDigest` and `completedAt`) | No: the result is no longer kept, so use a new key to run it again |
 | `missing_key` / `invalid_key` | `requireKey` is set and no key was sent, or the key is empty or longer than 255 characters (`isError`) | No |
 
 Calls without a key run normally every time, so a deliberate repeat is never blocked. Thrown errors and `isError` results are not remembered (unless you set `cacheErrors`), so a failed call can be retried. Arguments are compared by their RFC 8785 canonical form, so key order doesn't matter.
@@ -83,7 +84,8 @@ Calls without a key run normally every time, so a deliberate repeat is never blo
 |---|---|
 | `completed` | The call finished. The original result and its SHA-256 digest are returned, with a note not to run it again |
 | `in_progress` | The call is still running; check again after `retryAfterMs` |
-| `unknown` | No record within the retention window, so the call never started and retrying with the same key is safe |
+| `expired` | The call finished, but its result is past `retentionMs` and no longer kept. Its digest and completion time are returned |
+| `unknown` | No record within `rememberMs`, so the call never started and retrying with the same key is safe |
 
 Lookups only see the caller's own scope. In code, `safe.lookup(key)` does the same.
 
@@ -102,7 +104,7 @@ await createSchema(pool); // creates the table if missing; or copy postgresSchem
 const safe = retrySafe({ store: new PostgresStore(pool) });
 ```
 
-Each store operation is one atomic SQL statement, so any number of server processes can share the table and exactly one of them runs a given key. It works with anything that has a `query(text, params)` method returning `{ rows }`, such as `pg` or PGlite. Expired records are ignored automatically; call `store.prune()` on a schedule to delete them.
+Each store operation is one atomic SQL statement, so any number of server processes can share the table and exactly one of them runs a given key. It works with anything that has a `query(text, params)` method returning `{ rows }`, such as `pg` or PGlite. Records past `rememberMs` are ignored automatically; call `store.prune()` on a schedule to delete them. On a table created by an earlier version, `createSchema` adds the `forget_at` column.
 
 ## Durable storage: Redis
 
@@ -148,6 +150,7 @@ These are local tests in the contract's shape ([test/contract.test.ts](test/cont
 |---|---|---|
 | `store` | required | Where operation records live: `MemoryStore` (in-process only), `PostgresStore`, `RedisStore` or `DynamoDBStore` |
 | `retentionMs` | 24 hours | How long a finished result is replayed |
+| `rememberMs` | 30 days | How long a finished call's key stays taken; between `retentionMs` and this, a retry gets `expired`. Must be at least `retentionMs` |
 | `leaseMs` | 30 s | How long a running call holds its key without renewing; after that, a retry takes the key over |
 | `keyFields` | `idempotency-key`, `idempotencyKey` | `_meta` fields the key is read from |
 | `requireKey` | `false` | Refuse calls that carry no key |
@@ -156,7 +159,9 @@ These are local tests in the contract's shape ([test/contract.test.ts](test/cont
 
 ## Guarantees and limits
 
-- Within the retention window and one scope, a key runs the tool at most once at a time, and a finished result is replayed instead of re-run.
+- Within one scope, a key runs the tool at most once at a time. A finished call is replayed within `retentionMs` and answered `expired` until `rememberMs`; only after that can the same key run again.
+- The whole record, result included, stays in the store until `rememberMs` (30 days by default), even though it is replayed only within `retentionMs`. Keep that in mind for results that hold personal data.
+- Records written by a version without `rememberMs` keep their old lifetime: they are forgotten at the end of their retention.
 - `MemoryStore` doesn't survive a restart, and it doesn't coordinate between processes. The Postgres, Redis and DynamoDB stores do both.
 - If the process dies after the side effect but before its result is saved, the record stays in progress until the lease (default 30 s) runs out, then a retry runs the tool again. Passing the key on to downstream APIs that accept an idempotency key (`op.key`) closes this gap where they support it.
 - Leases and retention use the server's clock, so keep server clocks in sync when several instances share one store.

@@ -18,6 +18,14 @@ export interface RetrySafeOptions {
   store: IdempotencyStore;
   /** How long a completed result is replayed for, in ms. Default: 24 hours. */
   retentionMs?: number;
+  /**
+   * How long a completed operation is remembered, in ms from completion. After
+   * `retentionMs` and until then, a retry with the same key is refused as
+   * `expired` instead of running again; the full record stays in the store until
+   * then. After it, the key is forgotten and runs as new. Default: 30 days. Must
+   * be at least `retentionMs`.
+   */
+  rememberMs?: number;
   /** How long an executor holds a key without renewing, in ms. Default: 30 s. */
   leaseMs?: number;
   /** `_meta` fields to read the key from. Default: `idempotency-key`, `idempotencyKey`. */
@@ -63,11 +71,13 @@ export type OperationStatus =
   | 'replayed'
   | 'in_progress'
   | 'binding_mismatch'
+  | 'expired'
   | 'missing_key'
   | 'invalid_key';
 
 export type LookupResult =
   | { status: 'completed'; result: CallToolResult; resultDigest: string; completedAt: number; expiresAt: number }
+  | { status: 'expired'; resultDigest: string; completedAt: number; expiresAt: number; forgetAt: number }
   | { status: 'in_progress'; leaseExpiresAt: number }
   | { status: 'unknown' };
 
@@ -90,6 +100,10 @@ export interface RetrySafe {
 export function retrySafe(options: RetrySafeOptions): RetrySafe {
   const store = options.store;
   const retentionMs = options.retentionMs ?? DAY_MS;
+  const rememberMs = options.rememberMs ?? 30 * DAY_MS;
+  if (rememberMs < retentionMs) {
+    throw new RangeError(`retrySafe: rememberMs (${rememberMs}) must be at least retentionMs (${retentionMs})`);
+  }
   const leaseMs = options.leaseMs ?? 30_000;
   const keyFields = options.keyFields ?? DEFAULT_KEY_FIELDS;
   const scopeOf = options.scope ?? ((ctx: ServerContext) => ctx.http?.authInfo?.clientId);
@@ -101,6 +115,9 @@ export function retrySafe(options: RetrySafeOptions): RetrySafe {
     const record = await store.get({ key: storeKey(lookupOptions.scope, key), now: now() });
     if (record === undefined) return { status: 'unknown' };
     if (record.state === 'pending') return { status: 'in_progress', leaseExpiresAt: record.leaseExpiresAt };
+    if (record.expiresAt <= now()) {
+      return { status: 'expired', resultDigest: record.resultDigest, completedAt: record.completedAt, expiresAt: record.expiresAt, forgetAt: record.forgetAt };
+    }
     return {
       status: 'completed',
       result: record.result as CallToolResult,
@@ -140,6 +157,9 @@ export function retrySafe(options: RetrySafeOptions): RetrySafe {
           const retryAfterMs = Math.max(1000, record.leaseExpiresAt - now());
           return statusResult('in_progress', key, `Operation "${key}" is still running. Nothing new was executed. Retry with the same key in about ${Math.ceil(retryAfterMs / 1000)} s to get its result.`, { retryAfterMs });
         }
+        if (record.expiresAt <= now()) {
+          return statusResult('expired', key, `Operation "${key}" already ran, at ${new Date(record.completedAt).toISOString()}. Its result is no longer kept, so it can't be replayed. Nothing was executed. If you mean to run it again, use a new key.`, { resultDigest: record.resultDigest, completedAt: record.completedAt });
+        }
         return withMeta(record.result as CallToolResult, { status: 'replayed', key, resultDigest: record.resultDigest });
       }
 
@@ -161,13 +181,14 @@ export function retrySafe(options: RetrySafeOptions): RetrySafe {
       }
 
       const resultDigest = digest(result);
-      const completed = await store.complete({ key: recordKey, owner, now: now(), retentionMs, result, resultDigest });
+      const completed = await store.complete({ key: recordKey, owner, now: now(), retentionMs, forgetMs: rememberMs, result, resultDigest });
       return withMeta(result, { status: 'executed', key, resultDigest, ...(completed ? {} : { warning: 'lease_lost' }) });
     };
   }
 
   function registerStatusTool(server: McpServer, toolOptions: { name?: string; description?: string } = {}): RegisteredTool {
     const hours = Math.round((retentionMs / 3_600_000) * 10) / 10;
+    const days = Math.round((rememberMs / 86_400_000) * 10) / 10;
     return server.registerTool(
       toolOptions.name ?? 'get_operation_status',
       {
@@ -175,7 +196,7 @@ export function retrySafe(options: RetrySafeOptions): RetrySafe {
           toolOptions.description ??
           `Look up an earlier tool call by the idempotency key it was sent with, without running anything. ` +
             `Use it when a call's response was lost: it returns the original result if the call finished, ` +
-            `or says the call is still running or was never recorded. Records are kept for ${hours} hours.`,
+            `or says the call is still running, has expired, or was never recorded. Results are kept for ${hours} hours; keys are remembered for ${days} days.`,
         inputSchema: fromJsonSchema<{ key: string }>({
           type: 'object',
           properties: { key: { type: 'string', description: 'The idempotency key the original call was sent with.' } },
@@ -195,6 +216,12 @@ export function retrySafe(options: RetrySafeOptions): RetrySafe {
             structuredContent: { status: 'completed', key, resultDigest: found.resultDigest, completedAt: found.completedAt, expiresAt: found.expiresAt, result: found.result },
           };
         }
+        if (found.status === 'expired') {
+          return {
+            content: [{ type: 'text', text: `Operation "${key}" finished at ${new Date(found.completedAt).toISOString()}. Its result is no longer kept, so it can't be shown; do not run it again.` }],
+            structuredContent: { status: 'expired', key, resultDigest: found.resultDigest, completedAt: found.completedAt, expiresAt: found.expiresAt, forgetAt: found.forgetAt },
+          };
+        }
         if (found.status === 'in_progress') {
           const retryAfterMs = Math.max(1000, found.leaseExpiresAt - now());
           return {
@@ -206,7 +233,7 @@ export function retrySafe(options: RetrySafeOptions): RetrySafe {
           content: [
             {
               type: 'text',
-              text: `No record of operation "${key}" in the last ${hours} hours. If it was sent within that time, it never started, so retrying it with the same key is safe.`,
+              text: `No record of operation "${key}" in the last ${days} days. If it was sent within that time, it never started, so retrying it with the same key is safe.`,
             },
           ],
           structuredContent: { status: 'unknown', key },

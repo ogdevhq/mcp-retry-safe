@@ -44,7 +44,8 @@ local now, lease = tonumber(ARGV[3]), tonumber(ARGV[4])
 local state = redis.call('HGET', key, 'state')
 local takeover = '0'
 if state == 'completed' then
-  if tonumber(redis.call('HGET', key, 'expires_at')) > now then
+  -- A record written before forget_at existed is forgotten at its expiry.
+  if tonumber(redis.call('HGET', key, 'forget_at') or redis.call('HGET', key, 'expires_at')) > now then
     return redis.call('HGETALL', key)
   end
   redis.call('DEL', key)
@@ -73,10 +74,10 @@ return 1
 
 const COMPLETE = `
 if redis.call('HGET', KEYS[1], 'state') ~= 'pending' or redis.call('HGET', KEYS[1], 'owner') ~= ARGV[1] then return 0 end
-local now, retention = tonumber(ARGV[2]), tonumber(ARGV[3])
+local now, retention, forget = tonumber(ARGV[2]), tonumber(ARGV[3]), tonumber(ARGV[4])
 redis.call('HDEL', KEYS[1], 'owner', 'lease_expires_at')
-redis.call('HSET', KEYS[1], 'state', 'completed', 'completed_at', ARGV[2], 'expires_at', tostring(now + retention), 'result', ARGV[4], 'result_digest', ARGV[5])
-redis.call('PEXPIRE', KEYS[1], retention)
+redis.call('HSET', KEYS[1], 'state', 'completed', 'completed_at', ARGV[2], 'expires_at', tostring(now + retention), 'forget_at', tostring(now + forget), 'result', ARGV[5], 'result_digest', ARGV[6])
+redis.call('PEXPIRE', KEYS[1], forget)
 return 1
 `;
 
@@ -112,8 +113,8 @@ export class RedisStore implements IdempotencyStore {
     return Number(await this.#redis.eval(RENEW, [this.#prefix + key], [owner, String(now), String(leaseMs)])) === 1;
   }
 
-  async complete({ key, owner, now, retentionMs, result, resultDigest }: CompleteInput): Promise<boolean> {
-    const reply = await this.#redis.eval(COMPLETE, [this.#prefix + key], [owner, String(now), String(retentionMs), JSON.stringify(result), resultDigest]);
+  async complete({ key, owner, now, retentionMs, forgetMs, result, resultDigest }: CompleteInput): Promise<boolean> {
+    const reply = await this.#redis.eval(COMPLETE, [this.#prefix + key], [owner, String(now), String(retentionMs), String(forgetMs), JSON.stringify(result), resultDigest]);
     return Number(reply) === 1;
   }
 
@@ -125,7 +126,7 @@ export class RedisStore implements IdempotencyStore {
     const list = asList(await this.#redis.eval(`return redis.call('HGETALL', KEYS[1])`, [this.#prefix + key], []));
     if (list.length === 0) return undefined;
     const record = toRecord(key, list);
-    if (record.state === 'completed' && record.expiresAt <= now) return undefined;
+    if (record.state === 'completed' && record.forgetAt <= now) return undefined;
     return record;
   }
 }
@@ -155,6 +156,7 @@ function toRecord(key: string, flat: string[]): OperationRecord {
     createdAt: Number(h.created_at),
     completedAt: Number(h.completed_at),
     expiresAt: Number(h.expires_at),
+    forgetAt: Number(h.forget_at ?? h.expires_at),
     result: JSON.parse(h.result ?? 'null'),
     resultDigest: h.result_digest ?? '',
   };

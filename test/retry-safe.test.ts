@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { MemoryStore, digest } from '../src/index.js';
+import { MemoryStore, digest, retrySafe } from '../src/index.js';
 import { createHarness, operationMeta, text } from './harness.js';
 
 type Harness = Awaited<ReturnType<typeof createHarness>>;
@@ -16,6 +16,7 @@ afterEach(async () => {
 });
 
 const order = { customer: 'cus_42', amount: 1999 };
+const DAY = 24 * 60 * 60 * 1000;
 
 describe('A1: effect count on an identical retry after a lost response', () => {
   it('without the library, the retry charges the card a second time', async () => {
@@ -181,9 +182,50 @@ describe('expiry, takeover and scope', () => {
     await h.call('charge_card', order, 'op-1');
     clock += 59_999;
     expect(operationMeta(await h.call('charge_card', order, 'op-1'))).toMatchObject({ status: 'replayed' });
-    clock += 1;
+    expect(h.ledger).toHaveLength(1);
+  });
+
+  it('after retention, an identical retry is refused as expired and nothing runs', async () => {
+    let clock = 1_000_000;
+    const h = await setup({ now: () => clock, retentionMs: 60_000, rememberMs: 600_000 });
+    const first = await h.call('charge_card', order, 'op-1');
+    clock += 60_000;
+    const late = await h.call('charge_card', order, 'op-1');
+    expect(late.isError).toBe(true);
+    expect(operationMeta(late)).toMatchObject({ status: 'expired', key: 'op-1', resultDigest: operationMeta(first)?.resultDigest });
+    expect(h.ledger).toHaveLength(1);
+  });
+
+  it('after retention, a changed retry is still a binding mismatch', async () => {
+    let clock = 1_000_000;
+    const h = await setup({ now: () => clock, retentionMs: 60_000, rememberMs: 600_000 });
+    await h.call('charge_card', order, 'op-1');
+    clock += 60_000;
+    expect(operationMeta(await h.call('charge_card', { ...order, amount: 2999 }, 'op-1'))).toMatchObject({ status: 'binding_mismatch' });
+    expect(h.ledger).toHaveLength(1);
+  });
+
+  it('once rememberMs has passed, the key is forgotten and a call with it runs as new', async () => {
+    let clock = 1_000_000;
+    const h = await setup({ now: () => clock, retentionMs: 60_000, rememberMs: 600_000 });
+    await h.call('charge_card', order, 'op-1');
+    clock += 600_000;
     expect(operationMeta(await h.call('charge_card', order, 'op-1'))).toMatchObject({ status: 'executed' });
     expect(h.ledger).toHaveLength(2);
+  });
+
+  it('remembers keys for 30 days by default', async () => {
+    let clock = 1_000_000;
+    const h = await setup({ now: () => clock });
+    await h.call('charge_card', order, 'op-1');
+    clock += 30 * DAY - 1;
+    expect(operationMeta(await h.call('charge_card', order, 'op-1'))).toMatchObject({ status: 'expired' });
+    clock += 1;
+    expect(operationMeta(await h.call('charge_card', order, 'op-1'))).toMatchObject({ status: 'executed' });
+  });
+
+  it('refuses a rememberMs shorter than retentionMs', () => {
+    expect(() => retrySafe({ store: new MemoryStore(), retentionMs: 60_000, rememberMs: 59_999 })).toThrow(/rememberMs/);
   });
 
   it('takes over a key whose executor died, once its lease has run out', async () => {
@@ -223,6 +265,24 @@ describe('lookup by key alone', () => {
     if (found.status !== 'completed') return;
     expect(found.resultDigest).toBe(operationMeta(first)?.resultDigest);
     expect(digest(found.result)).toBe(found.resultDigest);
+    expect(h.ledger).toHaveLength(1);
+  });
+
+  it('reports an operation past its retention as expired, with its digest but not its result', async () => {
+    let clock = 1_000_000;
+    const h = await setup({ now: () => clock, retentionMs: 60_000, rememberMs: 600_000 });
+    const first = await h.call('charge_card', order, 'op-1');
+    clock += 60_000;
+    expect(await h.safe.lookup('op-1')).toEqual({
+      status: 'expired',
+      resultDigest: operationMeta(first)?.resultDigest,
+      completedAt: 1_000_000,
+      expiresAt: 1_060_000,
+      forgetAt: 1_600_000,
+    });
+    const status = await h.status('op-1');
+    expect(status.structuredContent).toMatchObject({ status: 'expired', key: 'op-1', resultDigest: operationMeta(first)?.resultDigest, forgetAt: 1_600_000 });
+    expect(status.structuredContent).not.toHaveProperty('result');
     expect(h.ledger).toHaveLength(1);
   });
 });

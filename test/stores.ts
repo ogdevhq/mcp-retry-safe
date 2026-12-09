@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { PGlite } from '@electric-sql/pglite';
-import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
+import { DynamoDBClient, UpdateItemCommand } from '@aws-sdk/client-dynamodb';
 import { Redis } from 'ioredis';
 import RedisMock from 'ioredis-mock';
 import pg from 'pg';
@@ -19,6 +19,12 @@ export interface StoreFixture {
   /** A second store instance over the same data, as a restarted process would open it. */
   reopen(): Promise<IdempotencyStore>;
   close(): Promise<void>;
+  /**
+   * Remove `forget_at` from a stored completed record, so it looks like one
+   * written before that field existed. Not set for MemoryStore, which keeps
+   * nothing across versions.
+   */
+  makeLegacy?(key: string): Promise<void>;
 }
 
 /**
@@ -52,6 +58,9 @@ function redisMockFixture(): StoreFixture {
       clients.push(other);
       return new RedisStore(fromIoredis(other), { prefix });
     },
+    async makeLegacy(key) {
+      await client?.hdel(prefix + key, 'forget_at');
+    },
     async close() {
       if (client) await client.flushall();
       clients.splice(0).forEach((c) => c.disconnect());
@@ -74,6 +83,9 @@ function redisFixture(): StoreFixture {
     },
     async reopen() {
       return connect();
+    },
+    async makeLegacy(key) {
+      await clients[0]?.hdel(prefix + key, 'forget_at');
     },
     async close() {
       const c = clients[0];
@@ -121,6 +133,9 @@ function dynamoFixture(name: string, endpoint: () => Promise<string>, shutdown: 
     async reopen() {
       return new DynamoDBStore(client(), { table });
     },
+    async makeLegacy(key) {
+      await client().send(new UpdateItemCommand({ TableName: table, Key: { pk: { S: key } }, UpdateExpression: 'REMOVE forget_at' }));
+    },
     async close() {
       clients.splice(0).forEach((c) => c.destroy());
       await shutdown();
@@ -158,6 +173,9 @@ function pgliteFixture(): StoreFixture {
       if (db === undefined) throw new Error('create() first');
       return new PostgresStore(db as Queryable);
     },
+    async makeLegacy(key) {
+      await db?.query('UPDATE retry_safe_operations SET forget_at = NULL WHERE key = $1', [key]);
+    },
     async close() {
       await db?.close();
     },
@@ -180,6 +198,9 @@ function postgresFixture(): StoreFixture {
       const other = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 10 });
       reopened.push(other);
       return new PostgresStore(other, { table });
+    },
+    async makeLegacy(key) {
+      await pool?.query(`UPDATE ${table} SET forget_at = NULL WHERE key = $1`, [key]);
     },
     async close() {
       await pool?.query(`DROP TABLE IF EXISTS ${table}`);

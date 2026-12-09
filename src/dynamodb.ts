@@ -22,7 +22,7 @@ const TTL_GRACE_S = 3600;
 
 /**
  * Create the table: partition key `pk` (string), on-demand billing, and
- * DynamoDB TTL on the `ttl` attribute so expired records are deleted for free.
+ * DynamoDB TTL on the `ttl` attribute so forgotten records are deleted for free.
  * In production you'll usually declare the same thing in CloudFormation, CDK or
  * Terraform instead. Resolves once the table is ACTIVE.
  */
@@ -50,8 +50,8 @@ export async function createTable(client: DynamoDBClient, options: DynamoDBStore
  * number of servers (Lambda functions included) can share the table and a key is
  * claimed by exactly one of them. Reads are strongly consistent.
  *
- * Expired records are ignored on read and removed by DynamoDB TTL (which can lag
- * by hours or days; that only costs storage).
+ * Records past their forget time are ignored on read and removed by DynamoDB TTL
+ * (which can lag by hours or days; that only costs storage).
  */
 export class DynamoDBStore implements IdempotencyStore {
   readonly #client: DynamoDBClient;
@@ -73,10 +73,11 @@ export class DynamoDBStore implements IdempotencyStore {
             UpdateExpression:
               'SET #state = :pending, fingerprint = :fp, #owner = :owner, lease_expires_at = :lease, #ttl = :ttl, ' +
               'created_at = if_not_exists(created_at, :now) ' +
-              'REMOVE completed_at, expires_at, #result, result_digest',
+              'REMOVE completed_at, expires_at, forget_at, #result, result_digest',
             ConditionExpression:
               'attribute_not_exists(pk) ' +
-              'OR (#state = :completed AND expires_at <= :now) ' +
+              // A record written before forget_at existed is forgotten at its expiry.
+              'OR (#state = :completed AND (forget_at <= :now OR (attribute_not_exists(forget_at) AND expires_at <= :now))) ' +
               'OR (#state = :pending AND lease_expires_at <= :now AND fingerprint = :fp)',
             ExpressionAttributeNames: { '#state': 'state', '#owner': 'owner', '#ttl': 'ttl', '#result': 'result' },
             ExpressionAttributeValues: {
@@ -94,7 +95,7 @@ export class DynamoDBStore implements IdempotencyStore {
         );
         const old = Attributes;
         if (old?.state?.S === 'completed') {
-          // Expired completed record replaced: that's a fresh operation, so reset created_at.
+          // Forgotten completed record replaced: that's a fresh operation, so reset created_at.
           await this.#client.send(
             new UpdateItemCommand({
               TableName: this.#table,
@@ -125,20 +126,21 @@ export class DynamoDBStore implements IdempotencyStore {
     });
   }
 
-  async complete({ key, owner, now, retentionMs, result, resultDigest }: CompleteInput): Promise<boolean> {
+  async complete({ key, owner, now, retentionMs, forgetMs, result, resultDigest }: CompleteInput): Promise<boolean> {
     return this.#ownerUpdate(
       key,
       owner,
-      'SET #state = :completed, completed_at = :now, expires_at = :expires, #result = :result, result_digest = :digest, #ttl = :ttl ' +
+      'SET #state = :completed, completed_at = :now, expires_at = :expires, forget_at = :forget, #result = :result, result_digest = :digest, #ttl = :ttl ' +
         'REMOVE #owner, lease_expires_at',
       {
         ':completed': { S: 'completed' },
         ':now': { N: String(now) },
         ':expires': { N: String(now + retentionMs) },
+        ':forget': { N: String(now + forgetMs) },
         // A string, not a map: the replay must be exactly what was stored.
         ':result': { S: JSON.stringify(result) },
         ':digest': { S: resultDigest },
-        ':ttl': { N: String(ttlSeconds(now + retentionMs)) },
+        ':ttl': { N: String(ttlSeconds(now + forgetMs)) },
       },
     );
   }
@@ -165,7 +167,7 @@ export class DynamoDBStore implements IdempotencyStore {
     const item = await this.#getItem(key);
     if (item === undefined) return undefined;
     const record = toRecord(key, item);
-    if (record.state === 'completed' && record.expiresAt <= now) return undefined;
+    if (record.state === 'completed' && record.forgetAt <= now) return undefined;
     return record;
   }
 
@@ -214,6 +216,7 @@ function toRecord(key: string, item: Item): OperationRecord {
     createdAt: n('created_at'),
     completedAt: n('completed_at'),
     expiresAt: n('expires_at'),
+    forgetAt: item.forget_at ? n('forget_at') : n('expires_at'),
     result: JSON.parse(s('result') || 'null'),
     resultDigest: s('result_digest'),
   };
